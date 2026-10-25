@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.2.0] - 2026-10-24
+
+### Changed
+- Replace retained ASTs with document-version indexes of imports, JSX spans, class references and CSS rule offsets. Load TypeScript only when JSX analysis is needed.
+- Bound each index cache by document count and structural records, retaining one oversized index alone for reuse. Release entries when documents change, close, or become hidden.
+- Check for visible counterpart document types before analyzing highlights, avoiding filesystem lookups and unnecessary parsing.
+- Reuse unchanged highlight results across split views, preserving all overview-ruler matches, and update only affected editor decorations.
+- Resolve actual relative CSS Module imports, including multiple imports and stylesheets in other directories.
+- Share document opens and CSS indexes between Hover and Go to Definition.
+
+### Added
+- Static string bracket references such as `styles['with-dash']`.
+- Regression tests and a repeatable parser / retained-heap benchmark.
+
+### Fixed
+- Prevent stale index reuse when a file is reopened at the same document version.
+- Refresh highlights after text or visible-editor changes and cancel pending selection updates on editor switches.
+- Ignore commented imports, string contents, unrelated identifiers and locally shadowed CSS Module names.
+- Respect comments and quoted braces in CSS rule extraction, and avoid duplicate hover blocks for repeated class selectors in one rule.
+- Ignore cancelled or outdated asynchronous provider results and handle missing imported stylesheets.
+
 ## [0.1.1] - 2026-04-27
 
 ### Changed

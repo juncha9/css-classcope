@@ -1,39 +1,43 @@
 import * as vscode from 'vscode';
 import {
-    SELECTION_DEBOUNCE_MS,
-    DEFAULT_HIGHLIGHT_COLOR,
-    OUTLINE_ALPHA,
-    BACKGROUND_ALPHA,
-    SUPPORTED_LANGUAGES,
-    JSX_LANGUAGES,
+    SELECTION_DEBOUNCE_MS, DEFAULT_HIGHLIGHT_COLOR, OUTLINE_ALPHA, BACKGROUND_ALPHA,
+    SUPPORTED_LANGUAGES, JSX_LANGUAGES,
 } from './_defs';
 import { SourceLanguage } from './_types';
 import {
-    withAlpha,
-    findCssModuleForTsx,
-    findTsxForCssModule,
-    findClassRanges,
-    getClassNameAtPosition,
-    getCssModuleImportIdentifier,
-    getCurrentClassNames,
-    findStyleRefsInTsx,
-    extractRuleBlocks,
+    withAlpha, getJsxIndex, currentClasses, referenceAt, moduleUri, visibleDocuments, isCssModule,
+    findClassRanges, getClassNameAtPosition, findStyleRefsInTsx, extractRuleBlocks,
+    invalidateDocumentIndexes, retainDocumentIndexes, clearDocumentIndexes,
 } from './_libs';
+
+interface HighlightTarget {
+    tsxDocument: vscode.TextDocument;
+    cssDocument: vscode.TextDocument;
+    identifier: string;
+    classNames: string[];
+}
+interface HighlightSnapshot {
+    targets: Array<HighlightTarget & { tsxVersion: number; cssVersion: number }>;
+    ranges: Map<vscode.TextDocument, vscode.Range[]>;
+}
 
 let highlightDecoration: vscode.TextEditorDecorationType | undefined;
 let selectionDebounceTimer: NodeJS.Timeout | undefined;
+let lastHighlight: HighlightSnapshot | undefined;
+let active = false;
+const inFlightDocuments = new Map<string, Promise<vscode.TextDocument | undefined>>();
+const appliedHighlights = new Map<vscode.TextEditor, {
+    document: vscode.TextDocument; version: number; ranges: vscode.Range[];
+}>();
 
 function initDecoration(): void {
     disposeDecoration();
     const color = vscode.workspace.getConfiguration('cssClasscope')
         .get<string>('highlightColor', DEFAULT_HIGHLIGHT_COLOR);
     const strongColor = withAlpha(color, OUTLINE_ALPHA);
-    const opaqueBackground = withAlpha(color, BACKGROUND_ALPHA);
-    // outline은 레이아웃에 영향을 주지 않으면서 다른 decoration 위에 덧그려져
-    // 선택 영역/word-match 같은 내장 하이라이트에 잘 묻히지 않는다.
     highlightDecoration = vscode.window.createTextEditorDecorationType({
-        backgroundColor: opaqueBackground,
-        outline: `1px solid ${strongColor}`,
+        backgroundColor: withAlpha(color, BACKGROUND_ALPHA),
+        outline: '1px solid ' + strongColor,
         borderRadius: '2px',
         overviewRulerColor: strongColor,
         overviewRulerLane: vscode.OverviewRulerLane.Right,
@@ -43,316 +47,246 @@ function initDecoration(): void {
 function disposeDecoration(): void {
     highlightDecoration?.dispose();
     highlightDecoration = undefined;
+    appliedHighlights.clear();
+    lastHighlight = undefined;
 }
 
 function clearAllHighlights(): void {
-    if (highlightDecoration == null) {
-        return;
-    }
-    for (const editor of vscode.window.visibleTextEditors) {
-        editor.setDecorations(highlightDecoration, []);
-    }
+    for (const editor of appliedHighlights.keys()) setHighlightRanges(editor, []);
+    lastHighlight = undefined;
 }
 
-export function activate(context: vscode.ExtensionContext) {
-    initDecoration();
+function cancelPendingHighlight(): void {
+    if (selectionDebounceTimer != null) clearTimeout(selectionDebounceTimer);
+    selectionDebounceTimer = undefined;
+}
 
+function scheduleHighlight(): void {
+    if (!active) return;
+    cancelPendingHighlight();
+    selectionDebounceTimer = setTimeout(() => {
+        selectionDebounceTimer = undefined;
+        updateHighlight(vscode.window.activeTextEditor);
+    }, SELECTION_DEBOUNCE_MS);
+}
+
+export function activate(context: vscode.ExtensionContext): void {
+    active = true;
+    initDecoration();
     context.subscriptions.push(
         vscode.window.onDidChangeTextEditorSelection(event => {
-            if (selectionDebounceTimer != null) {
-                clearTimeout(selectionDebounceTimer);
+            if (event.textEditor === vscode.window.activeTextEditor) scheduleHighlight();
+        }),
+        vscode.window.onDidChangeActiveTextEditor(editor => {
+            cancelPendingHighlight();
+            updateHighlight(editor);
+        }),
+        vscode.window.onDidChangeVisibleTextEditors(editors => {
+            cancelPendingHighlight();
+            retainDocumentIndexes(editors.map(editor => editor.document));
+            updateHighlight(vscode.window.activeTextEditor);
+        }),
+        vscode.workspace.onDidCloseTextDocument(document => {
+            invalidateDocumentIndexes(document);
+            cancelPendingHighlight();
+            updateHighlight(vscode.window.activeTextEditor);
+        }),
+        // Language changes can close/reopen the document without changing the visible editor set.
+        vscode.workspace.onDidOpenTextDocument(document => {
+            if (vscode.window.visibleTextEditors.some(editor => editor.document === document)) {
+                updateHighlight(vscode.window.activeTextEditor);
             }
-            selectionDebounceTimer = setTimeout(() => {
-                selectionDebounceTimer = undefined;
-                updateHighlight(event.textEditor);
-            }, SELECTION_DEBOUNCE_MS);
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.window.onDidChangeActiveTextEditor(async editor => {
-            clearAllHighlights();
-            if (editor == null) {
-                return;
-            }
-            await updateHighlight(editor);
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.workspace.onDidChangeConfiguration(e => {
-            if (e.affectsConfiguration('cssClasscope.highlightColor') === false) {
-                return;
-            }
+        }),
+        vscode.workspace.onDidChangeTextDocument(event => {
+            if (event.contentChanges.length === 0) return;
+            invalidateDocumentIndexes(event.document);
+            if (vscode.window.visibleTextEditors.some(editor => editor.document === event.document)) scheduleHighlight();
+        }),
+        vscode.workspace.onDidChangeConfiguration(event => {
+            if (!event.affectsConfiguration('cssClasscope.highlightColor')) return;
+            cancelPendingHighlight();
             initDecoration();
-            const active = vscode.window.activeTextEditor;
-            if (active != null) {
-                updateHighlight(active);
-            }
-        })
+            updateHighlight(vscode.window.activeTextEditor);
+        }),
+        vscode.languages.registerHoverProvider([...JSX_LANGUAGES], { provideHover: provideStyleHover }),
+        vscode.languages.registerDefinitionProvider([...JSX_LANGUAGES], { provideDefinition: provideStyleDefinition }),
     );
-
-    const jsxSelector: vscode.DocumentSelector = [...JSX_LANGUAGES];
-
-    context.subscriptions.push(
-        vscode.languages.registerHoverProvider(jsxSelector, {
-            provideHover: provideStyleHover,
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.languages.registerDefinitionProvider(jsxSelector, {
-            provideDefinition: provideStyleDefinition,
-        })
-    );
-
-    const active = vscode.window.activeTextEditor;
-    if (active != null) {
-        updateHighlight(active);
-    }
+    updateHighlight(vscode.window.activeTextEditor);
 }
 
-/**
- * TSX 위치가 `<identifier>.<word>` 형태의 CSS Module 참조인지 확인하고,
- * 그 단어/범위/identifier를 함께 반환한다. 아니면 undefined.
- */
-function resolveStyleRefAtPosition(
-    document: vscode.TextDocument,
-    position: vscode.Position
-): { word: string; range: vscode.Range; identifier: string } | undefined {
-    const identifier = getCssModuleImportIdentifier(document);
-    if (identifier == null) {
-        return undefined;
-    }
-
-    const wordRange = document.getWordRangeAtPosition(position, /[a-zA-Z_][a-zA-Z0-9_]*/);
-    if (wordRange == null) {
-        return undefined;
-    }
-
-    const prefixLength = identifier.length + 1; // identifier + '.'
-    const prefixCol = wordRange.start.character - prefixLength;
-    if (prefixCol < 0) {
-        return undefined;
-    }
-
-    const prefixRange = new vscode.Range(
-        new vscode.Position(wordRange.start.line, prefixCol),
-        wordRange.start
-    );
-    if (document.getText(prefixRange) !== `${identifier}.`) {
-        return undefined;
-    }
-
+function resolveStyleRefAtPosition(document: vscode.TextDocument, position: vscode.Position) {
+    if (document.isClosed) return undefined;
+    const index = getJsxIndex(document);
+    const reference = referenceAt(index, document.offsetAt(position));
+    if (reference == null) return undefined;
+    const uri = moduleUri(document, index.imports[reference.module]);
+    if (uri == null) return undefined;
     return {
-        word: document.getText(wordRange),
-        range: wordRange,
-        identifier,
+        uri, word: reference.name, version: document.version,
+        range: new vscode.Range(document.positionAt(reference.nameStart), document.positionAt(reference.nameEnd)),
     };
 }
 
-/**
- * TSX의 `styles.foo` 위에 호버 시 대응하는 CSS Module 룰 블록을 보여준다.
- */
+function openCssDocument(uri: vscode.Uri): Promise<vscode.TextDocument | undefined> {
+    const key = uri.toString();
+    const existing = vscode.workspace.textDocuments.find(document => !document.isClosed && document.uri.toString() === key)
+        ?? visibleDocuments().find(document => document.uri.toString() === key);
+    if (existing) return Promise.resolve(existing);
+    const pending = inFlightDocuments.get(key);
+    if (pending) return pending;
+    const opening = Promise.resolve(vscode.workspace.openTextDocument(uri))
+        .catch(() => undefined).finally(() => {
+            if (inFlightDocuments.get(key) === opening) inFlightDocuments.delete(key);
+        });
+    inFlightDocuments.set(key, opening);
+    return opening;
+}
+
 async function provideStyleHover(
-    document: vscode.TextDocument,
-    position: vscode.Position
+    document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken
 ): Promise<vscode.Hover | undefined> {
+    if (!active || token?.isCancellationRequested) return undefined;
     const ref = resolveStyleRefAtPosition(document, position);
-    if (ref == null) {
-        return undefined;
-    }
-
-    const cssUri = await findCssModuleForTsx(document.uri);
-    if (cssUri == null) {
-        return undefined;
-    }
-    const cssDocument = await vscode.workspace.openTextDocument(cssUri);
-
-    const blocks = extractRuleBlocks(cssDocument.getText(), ref.word);
-    if (blocks.length === 0) {
-        return undefined;
-    }
-
-    const codeLang = cssDocument.languageId === 'scss' ? 'scss' : 'css';
-    const md = new vscode.MarkdownString();
-    md.isTrusted = false;
-    blocks.forEach((block, i) => {
-        if (i > 0) {
-            md.appendMarkdown('\n\n---\n\n');
-        }
-        md.appendCodeblock(block, codeLang);
+    if (!ref) return undefined;
+    const css = await openCssDocument(ref.uri);
+    if (!active || token?.isCancellationRequested || document.isClosed ||
+        document.version !== ref.version || !css || css.isClosed) return undefined;
+    const blocks = extractRuleBlocks(css, ref.word);
+    if (blocks.length === 0) return undefined;
+    const markdown = new vscode.MarkdownString();
+    markdown.isTrusted = false;
+    blocks.forEach((block, index) => {
+        if (index > 0) markdown.appendMarkdown('\n\n---\n\n');
+        markdown.appendCodeblock(block, css.languageId === 'scss' ? 'scss' : 'css');
     });
-
-    return new vscode.Hover(md, ref.range);
+    return new vscode.Hover(markdown, ref.range);
 }
 
-/**
- * TSX의 `styles.foo`에 Ctrl+Click 시 SCSS의 `.foo` 선언 위치로 점프할 수 있게 해준다.
- * (TypeScript 기본 정의 — `*.module.scss` 모듈 선언 — 와 함께 후보로 표시됨)
- */
 async function provideStyleDefinition(
-    document: vscode.TextDocument,
-    position: vscode.Position
+    document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken
 ): Promise<vscode.Definition | undefined> {
+    if (!active || token?.isCancellationRequested) return undefined;
     const ref = resolveStyleRefAtPosition(document, position);
-    if (ref == null) {
-        return undefined;
-    }
-
-    const cssUri = await findCssModuleForTsx(document.uri);
-    if (cssUri == null) {
-        return undefined;
-    }
-    const cssDocument = await vscode.workspace.openTextDocument(cssUri);
-
-    const ranges = findClassRanges(cssDocument, ref.word);
-    if (ranges.length === 0) {
-        return undefined;
-    }
-
-    return ranges.map(range => new vscode.Location(cssUri, range));
+    if (!ref) return undefined;
+    const css = await openCssDocument(ref.uri);
+    if (!active || token?.isCancellationRequested || document.isClosed ||
+        document.version !== ref.version || !css || css.isClosed) return undefined;
+    const ranges = findClassRanges(css, ref.word);
+    return ranges.length > 0 ? ranges.map(range => new vscode.Location(css.uri, range)) : undefined;
 }
 
-/**
- * 활성 에디터의 언어에 따라 TSX→CSS / CSS→TSX 방향으로 분기한다.
- */
-async function updateHighlight(editor: vscode.TextEditor): Promise<void> {
-    clearAllHighlights();
-    if (highlightDecoration == null) {
+function updateHighlight(editor: vscode.TextEditor | undefined): void {
+    if (!active) return;
+    if (!highlightDecoration || !editor || editor.document.isClosed ||
+        !vscode.window.visibleTextEditors.includes(editor) ||
+        !SUPPORTED_LANGUAGES.has(editor.document.languageId as SourceLanguage)) {
+        clearAllHighlights();
         return;
     }
-
-    const language = editor.document.languageId as SourceLanguage;
-    if (SUPPORTED_LANGUAGES.has(language) === false) {
-        return;
-    }
-
-    if (JSX_LANGUAGES.has(language)) {
-        await highlightFromTsx(editor, highlightDecoration);
-        return;
-    }
-
-    // css | scss
-    await highlightFromCss(editor, highlightDecoration);
+    const targets = JSX_LANGUAGES.has(editor.document.languageId as SourceLanguage)
+        ? targetsFromTsx(editor) : targetsFromCss(editor);
+    if (targets.length === 0) clearAllHighlights();
+    else applyHighlight(targets);
 }
 
-/**
- * TSX 커서 위치의 JSX className → 대응하는 CSS Module의 클래스 정의를 함께 강조.
- *
- * Flow:
- *  1) CSS Module import identifier 추출 (예: `styles`)
- *  2) 커서가 위치한 JSX의 className 수집
- *  3) 같은 디렉터리의 `.module.css` / `.module.scss` 파일 탐색
- *  4) 해당 CSS 파일이 열린 에디터가 있는지 확인 (없으면 종료)
- *  5) CSS / TSX 양쪽에 decoration 적용
- */
-async function highlightFromTsx(
-    tsxEditor: vscode.TextEditor,
-    decoration: vscode.TextEditorDecorationType
-): Promise<void> {
-    const document = tsxEditor.document;
-    const cursorPosition = tsxEditor.selection.active;
-
-    // (1) Resolve CSS module import identifier
-    const identifier = getCssModuleImportIdentifier(document);
-    if (identifier == null) {
-        return;
+function targetsFromTsx(editor: vscode.TextEditor): HighlightTarget[] {
+    const styles = visibleDocuments().filter(isCssModule);
+    if (styles.length === 0) return [];
+    const document = editor.document;
+    const index = getJsxIndex(document);
+    const targets: HighlightTarget[] = [];
+    for (const [module, classNames] of currentClasses(index, document.offsetAt(editor.selection.active))) {
+        const imported = index.imports[module];
+        const uri = moduleUri(document, imported);
+        const css = uri && styles.find(style => style.uri.toString() === uri.toString());
+        if (css) targets.push({ tsxDocument: document, cssDocument: css, identifier: imported.identifier, classNames });
     }
-
-    // (2) Collect classNames at cursor
-    const classNames = getCurrentClassNames(document, cursorPosition, identifier);
-    if (classNames.length === 0) {
-        return;
-    }
-
-    // (3) Locate matching CSS module file
-    const cssUri = await findCssModuleForTsx(document.uri);
-    if (cssUri == null) {
-        return;
-    }
-
-    // (4) Require the CSS file to be open in a visible editor
-    const cssEditor = vscode.window.visibleTextEditors.find(
-        editor => editor.document.uri.toString() === cssUri.toString()
-    );
-    if (cssEditor == null) {
-        return;
-    }
-
-    // (5) Apply decorations
-    const cssRanges = classNames.flatMap(
-        className => findClassRanges(cssEditor.document, className)
-    );
-    if (cssRanges.length > 0) {
-        cssEditor.setDecorations(decoration, cssRanges);
-    }
-
-    const tsxRanges = findStyleRefsInTsx(document, classNames, identifier);
-    if (tsxRanges.length > 0) {
-        tsxEditor.setDecorations(decoration, tsxRanges);
-    }
+    return targets;
 }
 
-/**
- * CSS/SCSS 커서 위치의 클래스명 → 대응하는 TSX의 `styles.xxx` 참조를 함께 강조.
- *
- * Flow:
- *  1) 커서가 가리키는 클래스명 추출 (`.foo` 위에 있어야 함)
- *  2) 같은 basename의 TSX 파일 탐색
- *  3) TSX 파일이 열린 에디터가 있는지 확인 (없으면 종료)
- *  4) TSX의 CSS Module import identifier 확인
- *  5) CSS / TSX 양쪽에 decoration 적용
- */
-async function highlightFromCss(
-    cssEditor: vscode.TextEditor,
-    decoration: vscode.TextEditorDecorationType
-): Promise<void> {
-    const cssDocument = cssEditor.document;
-    const cursorPosition = cssEditor.selection.active;
-
-    // (1) 커서가 가리키는 클래스명
-    const className = getClassNameAtPosition(cssDocument, cursorPosition);
-    if (className == null) {
-        return;
+function targetsFromCss(editor: vscode.TextEditor): HighlightTarget[] {
+    const css = editor.document;
+    if (!isCssModule(css)) return [];
+    const sources = visibleDocuments().filter(document => JSX_LANGUAGES.has(document.languageId as SourceLanguage));
+    if (sources.length === 0) return [];
+    const className = getClassNameAtPosition(css, editor.selection.active);
+    if (!className) return [];
+    // Keep the existing TSX-over-JSX preference; all split views of the chosen document are updated.
+    sources.sort((a, b) => Number(b.languageId === 'typescriptreact') - Number(a.languageId === 'typescriptreact'));
+    for (const source of sources) {
+        const targets: HighlightTarget[] = [];
+        for (const imported of getJsxIndex(source).imports) {
+            if (moduleUri(source, imported)?.toString() === css.uri.toString()) {
+                targets.push({ tsxDocument: source, cssDocument: css, identifier: imported.identifier, classNames: [className] });
+            }
+        }
+        if (targets.length > 0) return targets;
     }
+    return [];
+}
 
-    // (2) 대응하는 TSX 파일 탐색
-    const tsxUri = await findTsxForCssModule(cssDocument.uri);
-    if (tsxUri == null) {
-        return;
+function applyHighlight(targets: HighlightTarget[]): void {
+    const normalized = targets.map(target => ({
+        ...target, classNames: [...new Set(target.classNames)].sort(),
+        tsxVersion: target.tsxDocument.version, cssVersion: target.cssDocument.version,
+    }));
+    const previous = lastHighlight;
+    const unchanged = previous != null && previous.targets.length === normalized.length &&
+        normalized.every((target, index) => {
+            const old = previous.targets[index];
+            return target.tsxDocument === old.tsxDocument && target.cssDocument === old.cssDocument &&
+                target.tsxVersion === old.tsxVersion && target.cssVersion === old.cssVersion &&
+                target.identifier === old.identifier && target.classNames.length === old.classNames.length &&
+                target.classNames.every((name, i) => name === old.classNames[i]);
+        });
+    let desired: Map<vscode.TextDocument, vscode.Range[]>;
+    if (unchanged) desired = previous.ranges;
+    else {
+        desired = new Map();
+        const append = (document: vscode.TextDocument, ranges: vscode.Range[]) => {
+            const bucket = desired.get(document);
+            if (bucket) for (const range of ranges) bucket.push(range);
+            else desired.set(document, ranges);
+        };
+        for (const target of normalized) {
+            append(target.cssDocument, target.classNames.flatMap(name => findClassRanges(target.cssDocument, name)));
+            append(target.tsxDocument, findStyleRefsInTsx(target.tsxDocument, target.classNames, target.identifier));
+        }
+        for (const [document, ranges] of desired) {
+            ranges.sort((a, b) => a.start.line - b.start.line || a.start.character - b.start.character
+                || a.end.line - b.end.line || a.end.character - b.end.character);
+            desired.set(document, ranges.filter((range, index) => index === 0 || !range.isEqual(ranges[index - 1])));
+        }
+        lastHighlight = { targets: normalized, ranges: desired };
     }
-
-    // (3) TSX 파일이 열린 에디터가 있는지
-    const tsxEditor = vscode.window.visibleTextEditors.find(
-        editor => editor.document.uri.toString() === tsxUri.toString()
-    );
-    if (tsxEditor == null) {
-        return;
+    for (const editor of appliedHighlights.keys()) {
+        if (!desired.has(editor.document) || !vscode.window.visibleTextEditors.includes(editor)) setHighlightRanges(editor, []);
     }
-
-    // (4) TSX의 import identifier 확인
-    const identifier = getCssModuleImportIdentifier(tsxEditor.document);
-    if (identifier == null) {
-        return;
-    }
-
-    // (5) Apply decorations
-    const cssRanges = findClassRanges(cssDocument, className);
-    if (cssRanges.length > 0) {
-        cssEditor.setDecorations(decoration, cssRanges);
-    }
-
-    const tsxRanges = findStyleRefsInTsx(tsxEditor.document, [className], identifier);
-    if (tsxRanges.length > 0) {
-        tsxEditor.setDecorations(decoration, tsxRanges);
+    for (const editor of vscode.window.visibleTextEditors) {
+        const ranges = desired.get(editor.document);
+        if (ranges) setHighlightRanges(editor, ranges);
     }
 }
 
-export function deactivate() {
-    if (selectionDebounceTimer != null) {
-        clearTimeout(selectionDebounceTimer);
-        selectionDebounceTimer = undefined;
+function setHighlightRanges(editor: vscode.TextEditor, ranges: vscode.Range[]): void {
+    const previous = appliedHighlights.get(editor);
+    if (!highlightDecoration || editor.document.isClosed || !vscode.window.visibleTextEditors.includes(editor)) {
+        appliedHighlights.delete(editor);
+        return;
     }
+    if (ranges.length === 0 && !previous) return;
+    if (previous?.document === editor.document && previous.version === editor.document.version &&
+        (previous.ranges === ranges || (previous.ranges.length === ranges.length &&
+        ranges.every((range, index) => range.isEqual(previous.ranges[index]))))) return;
+    editor.setDecorations(highlightDecoration, ranges);
+    if (ranges.length === 0) appliedHighlights.delete(editor);
+    else appliedHighlights.set(editor, { document: editor.document, version: editor.document.version, ranges });
+}
+
+export function deactivate(): void {
+    active = false;
+    cancelPendingHighlight();
     disposeDecoration();
+    clearDocumentIndexes();
+    inFlightDocuments.clear();
 }

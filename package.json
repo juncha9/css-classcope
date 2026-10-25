@@ -46,9 +46,11 @@
         }
     },
     "scripts": {
-        "build": "tsc -p ./",
-        "watch": "tsc -watch -p ./",
+        "build": "tsup src/extension.ts --format cjs --target node20 --external vscode --external typescript --out-dir dist --sourcemap --clean",
         "test": "vscode-test",
+        "test:unit": "node --test test/*.test.cjs",
+        "typecheck": "tsc --noEmit -p .",
+        "benchmark": "node test/benchmark.cjs",
         "package": "npx @vscode/vsce package",
         "publish": "npx @vscode/vsce publish"
     },
@@ -59,6 +61,7 @@
         "@types/node": "^22.19.17",
         "@types/vscode": "^1.109.0",
         "@vscode/test-cli": "^0.0.12",
-        "@vscode/test-electron": "^2.5.2"
+        "@vscode/test-electron": "^2.5.2",
+        "tsup": "^8.5.1"
     }
 }

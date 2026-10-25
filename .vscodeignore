@@ -18,6 +18,7 @@ samples/**
 **/*.ts
 
 # Test files
+test/**
 **/.vscode-test.*
 .vscode-test/**
 
@@ -27,4 +28,6 @@ samples/**
 # Package files
 *.vsix
 
+# Docs
+README_DEV.md
 [Dd]ocs/
