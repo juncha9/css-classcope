@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.1] - 2026-12-23
+
+### Changed
+- The license names juncha9 as the sole copyright holder. The MIT terms are unchanged.
+
 ## [0.2.0] - 2026-10-24
 
 ### Changed
