@@ -2,7 +2,7 @@
     "name": "css-classcope-v2",
     "displayName": "CSS Classcope v2",
     "description": "Bidirectionally highlights matching CSS Module classes between TSX and CSS/SCSS files",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "publisher": "juncha9",
     "license": "MIT",
     "repository": {
