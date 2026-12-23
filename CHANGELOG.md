@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.2] - 2026-12-23
+
+### Changed
+- Moved to the `juncha9` publisher under a new extension ID, `juncha9.css-classcope-v2`. The previous extension, `alkemic-studio.css-classcope`, no longer receives updates, so install this one and uninstall the old one.
+
 ## [0.2.1] - 2026-12-23
 
 ### Changed

@@ -1,9 +1,9 @@
 {
-    "name": "css-classcope",
-    "displayName": "CSS Classcope",
+    "name": "css-classcope-v2",
+    "displayName": "CSS Classcope v2",
     "description": "Bidirectionally highlights matching CSS Module classes between TSX and CSS/SCSS files",
     "version": "0.2.1",
-    "publisher": "alkemic-studio",
+    "publisher": "juncha9",
     "license": "MIT",
     "repository": {
         "type": "git",
